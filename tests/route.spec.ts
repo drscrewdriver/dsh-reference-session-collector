@@ -114,6 +114,21 @@ describe('GET op 分发', () => {
     expect((res.json().hits as unknown[]).length).toBeGreaterThan(0)
   })
 
+  // #71：平铺臂 kinds 解析与分组臂同口径（逗号分隔 / trim / 过滤空串）。
+  it('search 平铺臂 kinds → 只出指定类型', async () => {
+    const msg = await get('/api/dsh-reference-session-collector?op=search&q=搜索标记词&kinds=' + encodeURIComponent('user/message,assistant/message'))
+    expect(msg.statusCode).toBe(200)
+    const msgHits = (msg.json() as Record<string, unknown>).hits as Record<string, unknown>[]
+    expect(msgHits.length).toBeGreaterThan(0)
+    for (const hit of msgHits) expect(String(hit['kind'])).toBe('user/message')
+    // 显式要 tool/call：种子无该类型行 → 零命中（证明参数真被下推，而非被忽略）
+    const tool = await get('/api/dsh-reference-session-collector?op=search&q=搜索标记词&kinds=' + encodeURIComponent('tool/call'))
+    expect(((tool.json() as Record<string, unknown>).hits as unknown[]).length).toBe(0)
+    // 缺省（不传 kinds）仍能命中消息段——默认不过滤，CCI 共用面不回归
+    const plain = await get('/api/dsh-reference-session-collector?op=search&q=搜索标记词')
+    expect(((plain.json() as Record<string, unknown>).hits as unknown[]).length).toBeGreaterThan(0)
+  })
+
   it('search group=session 分组臂 → 200，命中行携会话级字段（steward 直连契约）', async () => {
     const res = await get('/api/dsh-reference-session-collector?op=search&group=session&q=搜索标记词&archived=all&sort=time')
     expect(res.statusCode).toBe(200)

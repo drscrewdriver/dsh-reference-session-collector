@@ -302,11 +302,16 @@ export function recallReport(ctx: QueryContext, sessionId: string): Record<strin
 export function search(
   ctx: QueryContext,
   query: string,
-  opts: { session?: string; limit?: number; redact?: boolean } = {},
+  opts: { session?: string; limit?: number; redact?: boolean; kinds?: readonly string[] } = {},
 ): { query: string; match: string; hits: Record<string, unknown>[] } {
   const match = sanitizeFtsQuery(query)
   if (match === '') return { query, match, hits: [] }
   const limit = Math.min(Math.max(1, Math.floor(opts.limit ?? 20)), 100)
+  // kinds 缺省 = 不过滤（平铺臂被 CCI 共用，改默认即回归）。
+  // 给了 kinds 才把类型过滤下推到 LIMIT 之前——这是「先过滤后截断」的正确顺序，
+  // 否则 rank 靠前的 tool/call、tool/result 会把消息段挤出窗口。
+  const kinds = opts.kinds !== undefined && opts.kinds.length > 0 ? [...opts.kinds] : undefined
+  const kindsClause = kinds === undefined ? '' : ` AND s.kind IN (${kinds.map(() => '?').join(', ')})`
   const snippetCol = (opts.redact === true ? REDACTED_FACE : PLAIN_FACE).searchTextHash
   const sessionClause = opts.session !== undefined && opts.session !== '' ? 'AND segments_fts.session_id = ?' : ''
   const sql = `SELECT segments_fts.session_id AS session_id, segments_fts.seq AS seq, segments_fts.kind AS kind,
@@ -314,12 +319,16 @@ export function search(
     FROM segments_fts
     JOIN segments s ON s.session_id = segments_fts.session_id AND s.seq = segments_fts.seq
     LEFT JOIN blocks b ON b.hash = s.${snippetCol}
-    WHERE segments_fts MATCH ? ${sessionClause}
+    WHERE segments_fts MATCH ? ${sessionClause}${kindsClause}
     ORDER BY rank LIMIT ?`
   const stmt = ctx.store.db.prepare(sql)
-  const hits = (opts.session !== undefined && opts.session !== ''
-    ? stmt.all(match, opts.session, limit)
-    : stmt.all(match, limit)) as unknown as Record<string, unknown>[]
+  const params: (string | number)[] = [
+    match,
+    ...(opts.session !== undefined && opts.session !== '' ? [opts.session] : []),
+    ...(kinds ?? []),
+    limit,
+  ]
+  const hits = stmt.all(...params) as unknown as Record<string, unknown>[]
   return { query, match, hits }
 }
 

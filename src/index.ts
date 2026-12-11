@@ -409,11 +409,14 @@ export async function handleDrsRequest(deps: DrsHandlerDeps, req: IncomingMessag
         writeJson(res, 200, { ok: true, ...grouped })
         return
       }
+      // kinds：与分组臂（:391）同口径——逗号分隔 / trim / 过滤空串；缺省不传即不过滤。
+      const kindsRaw = url.searchParams.get('kinds') ?? ''
       const limitRaw = url.searchParams.get('limit')
       writeJson(res, 200, { ok: true, ...search(deps.query, q, {
         ...(sessionId === '' ? {} : { session: sessionId }),
         ...(limitRaw === null ? {} : { limit: Number(limitRaw) }),
         ...(redact ? { redact: true } : {}),
+        ...(kindsRaw === '' ? {} : { kinds: kindsRaw.split(',').map(k => k.trim()).filter(Boolean) }),
       }) })
       return
     }

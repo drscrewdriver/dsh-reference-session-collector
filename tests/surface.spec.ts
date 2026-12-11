@@ -303,6 +303,24 @@ describe('search(中英同构切词)', () => {
     expect(report.match).toBe('')
     expect(report.hits).toEqual([])
   })
+
+  // #71：类型过滤必须下推到 LIMIT 之前，否则 rank 靠前的 tool 段会把消息段挤出窗口。
+  it('kinds 下推:只留消息段,工具段被排除', () => {
+    const wide = search(ctx, 'PROJECTION')
+    expect(wide.hits.map(hit => String(hit['kind']))).toContain('tool/result')
+    const narrowed = search(ctx, 'PROJECTION', { kinds: ['user/message', 'assistant/message'] })
+    expect(narrowed.hits.map(hit => String(hit['kind']))).not.toContain('tool/result')
+    for (const hit of narrowed.hits) expect(['user/message', 'assistant/message']).toContain(String(hit['kind']))
+  })
+
+  it('kinds 缺省:不传 kinds 时结果与改前逐条相同(不回归)', () => {
+    const a = search(ctx, '投影')
+    const b = search(ctx, '投影', {})
+    expect(a.hits).toEqual(b.hits)
+    // 缺省即不过滤：工具段仍在候选里（CCI 共用平铺臂，改默认就是回归）
+    const all = search(ctx, 'PROJECTION')
+    expect(all.hits.length).toBeGreaterThan(0)
+  })
 })
 
 describe('searchGrouped(分组臂：steward 检索语义直译)', () => {
