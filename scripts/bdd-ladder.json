@@ -43,7 +43,7 @@
       "rcVersion": "0.2.16-rc.1",
       "type": "B",
       "published": {
-        "rc": false,
+        "rc": true,
         "release": false
       }
     },
