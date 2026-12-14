@@ -51,9 +51,12 @@
     "typecheck": "tsc -p tsconfig.json --noEmit --pretty false",
     "smoke": "node scripts/smoke-lib.mjs",
     "smoke:real": "node scripts/rebuild-smoke.mjs",
-    "test": "vitest run",
+    "test": "vitest run && node scripts/check-bdd-anchors.mjs",
     "lint": "eslint src tests eslint.config.js",
-    "check": "npm run typecheck && npm run lint && npm run test && npm run build && npm run smoke"
+    "check": "npm run typecheck && npm run lint && npm run test && npm run build && npm run smoke",
+    "bdd:gen": "node scripts/gen-bdd-shadow.mjs --write",
+    "bdd:check": "node scripts/gen-bdd-shadow.mjs --check",
+    "test:shadow": "node scripts/test-shadow.mjs --check"
   },
   "files": [
     "README.md",
@@ -71,7 +74,8 @@
     "lib",
     "src",
     "assets",
-    "locale"
+    "locale",
+    "bdd"
   ],
   "engines": {
     "node": ">=22",
