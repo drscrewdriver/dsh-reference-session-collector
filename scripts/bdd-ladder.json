@@ -55,7 +55,7 @@
       "rcVersion": "0.2.17-rc.1",
       "type": "B",
       "published": {
-        "rc": false,
+        "rc": true,
         "release": false
       }
     },
