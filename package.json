@@ -1,6 +1,6 @@
 {
   "name": "dsh-reference-session-collector",
-  "version": "0.2.25-rc.1",
+  "version": "0.2.25",
   "publishConfig": {
     "registry": "https://registry.npmjs.org",
     "tag": "latest",
