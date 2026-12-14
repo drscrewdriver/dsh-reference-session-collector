@@ -232,6 +232,10 @@ function changelogHeader(next) {
 
 function changelogLine(next, kind) {
   const file = join(ROOT, manifest.changelogFile ?? 'CHANGELOG.md');
+  if (!existsSync(file)) {
+    console.log(`CHANGELOG ${manifest.changelogFile ?? 'CHANGELOG.md'} is absent; skipping the changelog line`);
+    return;
+  }
   const text = readFileSync(file, 'utf8');
   const lines = text.split(/\r?\n/);
   const header = changelogHeader(next);
