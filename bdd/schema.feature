@@ -5,7 +5,7 @@
 # @bdd-anchor: ReplaceSessionExtra
 # @bdd-anchor: StoredSegmentView
 # @bdd-anchor: StoredReplaceView
-# @bdd-hash: 815286a97c52
+# @bdd-hash: cf8ede917d7b
 
 Feature: schema
   作为本仓维护者

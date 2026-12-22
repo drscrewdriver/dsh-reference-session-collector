@@ -13,7 +13,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { openProjectionStore, type ProjectionStore } from '../src/schema.ts'
+import { openProjectionStore, PROJECTION_SCHEMA_VERSION, type ProjectionStore } from '../src/schema.ts'
 import type { ProjectionSegment, ProjectionReplace, SessionProjection, SessionSummary } from '../src/projection.ts'
 import {
   createQueryContext,
@@ -144,7 +144,7 @@ describe('status / listSessions(缓存层 2)', () => {
     expect(report['sessions']).toBe(2)
     expect(report['segments']).toBe(6)
     expect(report['replaces']).toBe(2)
-    expect(report['schema_version']).toBe('6')
+    expect(report['schema_version']).toBe(PROJECTION_SCHEMA_VERSION)
     const cache = report['cache'] as Record<string, unknown>
     expect(cache['summaries']).toBe(2)
     expect(cache['surface_ledger']).toHaveProperty('hits')

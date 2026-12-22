@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { openProjectionStore } from '../src/schema.ts'
+import { FTS_DELETE_BY_ROWID_SQL, openProjectionStore } from '../src/schema.ts'
 import { sanitizeFtsQuery } from '../src/segment.ts'
 import { projectSessionEvents } from '../src/projection.ts'
 import { hashOf } from '../src/blocks.ts'
@@ -108,7 +108,7 @@ describe('openProjectionStore / replaceSession', () => {
       const migrated = openProjectionStore(legacyDir)
       try {
         const version = migrated.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string }
-        expect(version.value).toBe('6')
+        expect(version.value).toBe('7')
         expect(migrated.summaries.size).toBe(0)
         expect((migrated.db.prepare('SELECT COUNT(*) AS c FROM sessions').get() as { c: number }).c).toBe(0)
         // v5 列形状已重建：text 实列消失、hash 列与 blocks 表在位
@@ -263,5 +263,143 @@ describe('openProjectionStore / replaceSession', () => {
         }
       } finally { store.close() }
     } finally { rmSync(dir4, { recursive: true, force: true }) }
+  })
+
+  it('issue #5：replaceSession 把 6 个 frame_* 水位列全部落库，重开库后水位仍在（不再被缺参绑成 NULL）', () => {
+    const wmDir = mkdtempSync(join(tmpdir(), 'drs-wm-'))
+    try {
+      const projection = projectSessionEvents(events, { dirId: 'dw', sessionId: 'sw' })
+      const store = openProjectionStore(wmDir)
+      try {
+        store.replaceSession(projection, 4096, 1000, {
+          frame: {
+            frame_offset: 4096,
+            frame_consumed: 3,
+            frame_roll_turn: 1,
+            frame_roll_step: 2,
+            frame_basis: 'chars/4',
+            frame_artifact: 'gen-0.zstd',
+          },
+        })
+        // 直接读 DB（summaries 是内存行，旧 bug 下它一直是对的，掩盖了落盘为 NULL）
+        const row = store.db.prepare(`SELECT frame_offset, frame_consumed, frame_roll_turn,
+          frame_roll_step, frame_basis, frame_artifact FROM sessions WHERE session_id=?`).get('sw') as
+          { frame_offset: number | null; frame_consumed: number | null; frame_roll_turn: number | null;
+            frame_roll_step: number | null; frame_basis: string | null; frame_artifact: string | null }
+        expect(row.frame_offset).toBe(4096)
+        expect(row.frame_consumed).toBe(3)
+        expect(row.frame_roll_turn).toBe(1)
+        expect(row.frame_roll_step).toBe(2)
+        expect(row.frame_basis).toBe('chars/4')
+        expect(row.frame_artifact).toBe('gen-0.zstd')
+      } finally { store.close() }
+
+      // 重开库从磁盘载入常驻 Map：水位仍在（否则重启后增量门禁失效，永远回退全量）
+      const reopened = openProjectionStore(wmDir)
+      try {
+        const row = reopened.summaries.get('sw')!
+        expect(row.frame_offset).toBe(4096)
+        expect(row.frame_consumed).toBe(3)
+        expect(row.frame_basis).toBe('chars/4')
+        expect(row.frame_artifact).toBe('gen-0.zstd')
+      } finally { reopened.close() }
+    } finally {
+      rmRetry(wmDir)
+    }
+  })
+
+  it('issue #5：segments_fts 按 rowid 定向删除，映射表随 replace/delete 同步且无悬挂', () => {
+    const ftsDir = mkdtempSync(join(tmpdir(), 'drs-ftsmap-'))
+    try {
+      const store = openProjectionStore(ftsDir)
+      try {
+        const projection = projectSessionEvents(events, { dirId: 'df', sessionId: 'sf' })
+        const other = projectSessionEvents(events, { dirId: 'dg', sessionId: 'sg' })
+        store.replaceSession(projection, 1, 1)
+        store.replaceSession(other, 1, 1)
+        const rowidsOf = (sessionId: string) =>
+          (store.db.prepare('SELECT rowid AS rid FROM segments_fts WHERE session_id=? ORDER BY rowid').all(sessionId) as unknown as { rid: number }[])
+            .map(r => r.rid)
+        const firstRowids = rowidsOf('sf')
+        expect(firstRowids).toHaveLength(2)
+        // 映射表与 FTS 行一一对应
+        const mappedRowids = () =>
+          (store.db.prepare('SELECT m.fts_rowid AS rid FROM segments_fts_map m JOIN segments_fts f ON f.rowid=m.fts_rowid WHERE m.session_id=? ORDER BY m.fts_rowid').all('sf') as unknown as { rid: number }[])
+            .map(r => r.rid)
+        expect(mappedRowids()).toEqual(firstRowids)
+
+        // 二次 replace：旧 FTS 行按 rowid 删掉，新行重新登记（旧映射不残留）
+        store.replaceSession(projection, 2, 2)
+        const secondRowids = rowidsOf('sf')
+        expect(secondRowids).toHaveLength(2)
+        expect(secondRowids).not.toEqual(firstRowids)
+        expect(mappedRowids()).toEqual(secondRowids)
+        expect((store.db.prepare('SELECT COUNT(*) c FROM segments_fts_map WHERE session_id=?').get('sf') as { c: number }).c).toBe(2)
+        // 没有任何映射指向已删除的 FTS rowid
+        expect((store.db.prepare('SELECT COUNT(*) c FROM segments_fts_map m LEFT JOIN segments_fts f ON f.rowid=m.fts_rowid WHERE f.rowid IS NULL').get() as { c: number }).c).toBe(0)
+
+        // 查询计划：按 rowid 删除走 FTS5 的 rowid 约束（INDEX 0:=），而非 session_id 的无约束全表扫
+        const plan = store.db.prepare(`EXPLAIN QUERY PLAN ${FTS_DELETE_BY_ROWID_SQL}`).all(secondRowids[0]!) as unknown as { detail: string }[]
+        expect(plan.map(p => p.detail).join('\n')).toContain('INDEX 0:=')
+
+        // deleteSession：FTS 行与映射一并清掉，幸存会话不受影响
+        expect(store.deleteSession('sf')).toBe(true)
+        expect(rowidsOf('sf')).toHaveLength(0)
+        expect((store.db.prepare('SELECT COUNT(*) c FROM segments_fts_map WHERE session_id=?').get('sf') as { c: number }).c).toBe(0)
+        expect(rowidsOf('sg')).toHaveLength(2)
+        expect((store.db.prepare('SELECT COUNT(*) c FROM segments_fts').get() as { c: number }).c).toBe(2)
+      } finally { store.close() }
+    } finally {
+      rmRetry(ftsDir)
+    }
+  })
+
+  it('issue #5：v6 库原地升 v7 —— 投影与 FTS 保留，rowid 映射回填，删除按 rowid 生效', () => {
+    const legacyDir = mkdtempSync(join(tmpdir(), 'drs-v6-'))
+    try {
+      const projection = projectSessionEvents(events, { dirId: 'dv6', sessionId: 'sv6' })
+      const seed = openProjectionStore(legacyDir)
+      try {
+        seed.replaceSession(projection, 4096, 1000, {
+          frame: {
+            frame_offset: 4096, frame_consumed: 3, frame_roll_turn: 1, frame_roll_step: 2,
+            frame_basis: 'chars/4', frame_artifact: 'gen-0.zstd',
+          },
+        })
+      } finally { seed.close() }
+      // 还原成 0.2.28（v6）的落盘形态：无映射表、版本串 6、frame_* 全 NULL
+      const downgrade = new DatabaseSync(join(legacyDir, 'projection.db'))
+      try {
+        downgrade.exec(`
+          DROP TABLE segments_fts_map;
+          UPDATE meta SET value='6' WHERE key='schema_version';
+          UPDATE sessions SET frame_offset=NULL, frame_consumed=NULL, frame_roll_turn=NULL,
+            frame_roll_step=NULL, frame_basis=NULL, frame_artifact=NULL`)
+      } finally { downgrade.close() }
+
+      const upgraded = openProjectionStore(legacyDir)
+      try {
+        const version = upgraded.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string }
+        expect(version.value).toBe('7')
+        // 原地升级：不 DROP、不重投 —— 会话/段/水位行仍在
+        expect(upgraded.summaries.size).toBe(1)
+        expect((upgraded.db.prepare('SELECT COUNT(*) c FROM segments').get() as { c: number }).c).toBe(2)
+        // 映射回填：每条旧 FTS 行都有 rowid 归属
+        expect((upgraded.db.prepare('SELECT COUNT(*) c FROM segments_fts').get() as { c: number }).c).toBe(2)
+        expect((upgraded.db.prepare('SELECT COUNT(*) c FROM segments_fts_map m JOIN segments_fts f ON f.rowid=m.fts_rowid').get() as { c: number }).c).toBe(2)
+        // 升级后 deleteSession 能按回填的 rowid 清掉旧 FTS 行（未回填则会留下孤儿）
+        expect(upgraded.deleteSession('sv6')).toBe(true)
+        expect((upgraded.db.prepare('SELECT COUNT(*) c FROM segments_fts').get() as { c: number }).c).toBe(0)
+        expect((upgraded.db.prepare('SELECT COUNT(*) c FROM segments_fts_map').get() as { c: number }).c).toBe(0)
+      } finally { upgraded.close() }
+      // 同版本串再开：不重复重置/回填
+      const again = openProjectionStore(legacyDir)
+      try {
+        expect((again.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string }).value).toBe('7')
+        expect(again.summaries.size).toBe(0)
+      } finally { again.close() }
+    } finally {
+      rmRetry(legacyDir)
+    }
   })
 })

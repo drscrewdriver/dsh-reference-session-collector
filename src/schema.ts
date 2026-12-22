@@ -1,6 +1,6 @@
 /**
- * 投影库装配（spec §DDL）：node:sqlite 五表一虚表（sessions/segments/replaces/
- * blocks/meta + segments_fts）+ WAL/mmap 缓存层 1 + sessions 汇总常驻 Map
+ * 投影库装配（spec §DDL）：node:sqlite 六表一虚表（sessions/segments/replaces/
+ * blocks/meta/segments_fts_map + segments_fts）+ WAL/mmap 缓存层 1 + sessions 汇总常驻 Map
  * （缓存层 2）。写纪律：每 session 全量重写式替换（事务内 DELETE+INSERT），
  * 幂等；字块一律走 blocks 字典 hash 引用（v5），脱敏派生臂同源生成。
  *
@@ -27,8 +27,11 @@ import { redactSecrets } from './redact.ts'
  *   （下一帧字节偏移，-1=无水位）、frame_consumed（已投影事件数，seq 稠密
  *   基线）、frame_roll_turn/step（滚动归属续算状态）、frame_basis（token
  *   口径档，变化即回退全量）、frame_artifact（水位所属产物文件名，换代=
- *   新文件=旧偏移作废）。旧库 DROP 重建→首轮全量重建投影并立水位。 */
-export const PROJECTION_SCHEMA_VERSION = '6'
+ *   新文件=旧偏移作废）。旧库 DROP 重建→首轮全量重建投影并立水位。
+ * v7=FTS 检索行 rowid 映射（issue #5）：segments_fts_map 登记 fts_rowid → (session_id, seq)。
+ *   session_id 是 UNINDEXED，清除 FTS 行不再 `WHERE session_id=?`（全表扫），改为
+ *   按 rowid 定向删除；v6 库原地升级（建映射表 + 从现有 FTS 行回填），不 DROP 投影。 */
+export const PROJECTION_SCHEMA_VERSION = '7'
 
 /** sessions 表原始行（snake_case 与 DDL 一致）。 */
 export interface SessionRow {
@@ -108,6 +111,13 @@ export interface StoredReplaceView {
   kind: 'compress' | 'recall'
   live: number
 }
+
+/**
+ * FTS5 行清除语句（issue #5）：segments_fts.session_id 是 UNINDEXED，
+ * `DELETE ... WHERE session_id=?` 会扫全表；按 rowid 删（rowid 由 segments_fts_map
+ * 定位）才走 rowid 索引。查询计划测试直接引用本常量。
+ */
+export const FTS_DELETE_BY_ROWID_SQL = 'DELETE FROM segments_fts WHERE rowid=?'
 
 /** 一个会话的先验状态（增量投影的折叠基座；由 getSessionState 产出）。 */
 export interface SessionPriorState {
@@ -195,6 +205,11 @@ CREATE INDEX IF NOT EXISTS idx_replaces_range ON replaces(session_id, start_seq)
 CREATE VIRTUAL TABLE IF NOT EXISTS segments_fts USING fts5(
   index_text, session_id UNINDEXED, seq UNINDEXED, kind UNINDEXED,
   tokenize='unicode61');
+CREATE TABLE IF NOT EXISTS segments_fts_map(
+  fts_rowid INTEGER PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  seq INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_segments_fts_map_session ON segments_fts_map(session_id);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 ${BLOCKS_DDL}
 `
@@ -231,6 +246,22 @@ function summaryToRow(s: SessionSummary, artifactBytes: number, artifactMtimeMs:
 }
 
 /**
+ * upsertSession 的 26 个绑定值（20 基础列 + 6 个 frame_* 水位列），全量与增量
+ * 两条写路径共用（issue #5：全量路径曾漏传 6 个水位实参，缺参被 SQLite 静默绑成 NULL）。
+ */
+function sessionUpsertValues(row: SessionRow): (string | number)[] {
+  return [
+    row.session_id, row.dir_id, row.title, row.cwd, row.event_count, row.max_seq,
+    row.turn_count, row.segment_tokens, row.surface_tokens, row.gross_saved,
+    row.recall_tokens, row.compress_pairs, row.recall_pairs, row.basis,
+    row.artifact_bytes, row.artifact_mtime_ms, row.last_time_ms, row.format_generation,
+    row.archived, row.synced_at,
+    row.frame_offset, row.frame_consumed, row.frame_roll_turn, row.frame_roll_step,
+    row.frame_basis, row.frame_artifact,
+  ]
+}
+
+/**
  * 打开（或创建）投影库。
  * @param dir - 库目录（缺省布局 ~/.dsh-reference-session-collector；env 覆盖在 sync 侧解析）。
  * @returns {@link ProjectionStore}，已载入 sessions 常驻 Map。
@@ -255,8 +286,14 @@ PRAGMA application_id=0x44525343;
   } catch {
     previous = undefined // 新库：meta 尚未存在
   }
-  if (previous !== undefined && previous.value !== PROJECTION_SCHEMA_VERSION) {
-    db.exec(`DROP TABLE IF EXISTS segments_fts;
+  // v6→v7 原地升级：只新增 segments_fts_map 并从现有 FTS 行回填 rowid 映射，保留投影
+  // （大库 DROP 重建代价过高）；其余版本串不符仍走断裂式 DROP 全建。
+  const previousVersion = previous?.value
+  const inPlaceFromV6 = previousVersion === '6'
+  const resets = previous !== undefined && previousVersion !== PROJECTION_SCHEMA_VERSION && !inPlaceFromV6
+  if (resets) {
+    db.exec(`DROP TABLE IF EXISTS segments_fts_map;
+             DROP TABLE IF EXISTS segments_fts;
              DROP TABLE IF EXISTS segments;
              DROP TABLE IF EXISTS replaces;
              DROP TABLE IF EXISTS sessions;
@@ -264,7 +301,19 @@ PRAGMA application_id=0x44525343;
              DROP TABLE IF EXISTS meta`)
   }
   db.exec(DDL)
-  if (previous !== undefined && previous.value !== PROJECTION_SCHEMA_VERSION) db.exec('VACUUM')
+  if (resets) db.exec('VACUUM')
+  if (inPlaceFromV6) {
+    // 旧 FTS 行全部归映射表所有：一次顺序扫完成回填，之后按 rowid 才能定向删。
+    db.exec('BEGIN')
+    try {
+      db.exec(`INSERT INTO segments_fts_map(fts_rowid, session_id, seq)
+               SELECT rowid, session_id, seq FROM segments_fts`)
+      db.exec('COMMIT')
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+  }
   db.prepare('INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
     .run('schema_version', PROJECTION_SCHEMA_VERSION)
 
@@ -286,7 +335,22 @@ PRAGMA application_id=0x44525343;
     session_id, seq, start_seq, end_seq, a_tokens, b_tokens, kind, turn, step, live)
     VALUES(?,?,?,?,?,?,?,?,?,?)`)
   const insertFts = db.prepare(`INSERT INTO segments_fts(index_text, session_id, seq, kind) VALUES(?,?,?,?)`)
-  const upsertSession = db.prepare(`INSERT INTO sessions(
+  const insertFtsMap = db.prepare(`INSERT INTO segments_fts_map(fts_rowid, session_id, seq) VALUES(?,?,?)`)
+  const selectFtsRowids = db.prepare(`SELECT fts_rowid FROM segments_fts_map WHERE session_id=?`)
+  const deleteFtsRowid = db.prepare(FTS_DELETE_BY_ROWID_SQL)
+  const deleteFtsMap = db.prepare(`DELETE FROM segments_fts_map WHERE session_id=?`)
+  /** 插入 FTS 行并登记其 rowid（issue #5：删除时只认 rowid 索引）。 */
+  const insertFtsRow = (indexText: string, sessionId: string, seq: number, kind: string): void => {
+    const info = insertFts.run(indexText, sessionId, seq, kind)
+    insertFtsMap.run(info.lastInsertRowid, sessionId, seq)
+  }
+  /** 清除会话的 FTS 行：按映射逐 rowid 删除；不执行 UNINDEXED session_id 上的全表扫。 */
+  const clearFtsRows = (sessionId: string): void => {
+    const rows = selectFtsRowids.all(sessionId) as unknown as { fts_rowid: number | bigint }[]
+    for (const ftsRow of rows) deleteFtsRowid.run(ftsRow.fts_rowid)
+    deleteFtsMap.run(sessionId)
+  }
+  const upsertSessionSql = `INSERT INTO sessions(
     session_id, dir_id, title, cwd, event_count, max_seq, turn_count, segment_tokens,
     surface_tokens, gross_saved, recall_tokens, compress_pairs, recall_pairs, basis,
     artifact_bytes, artifact_mtime_ms, last_time_ms, format_generation, archived, synced_at,
@@ -305,7 +369,17 @@ PRAGMA application_id=0x44525343;
       synced_at=excluded.synced_at,
       frame_offset=excluded.frame_offset, frame_consumed=excluded.frame_consumed,
       frame_roll_turn=excluded.frame_roll_turn, frame_roll_step=excluded.frame_roll_step,
-      frame_basis=excluded.frame_basis, frame_artifact=excluded.frame_artifact`)
+      frame_basis=excluded.frame_basis, frame_artifact=excluded.frame_artifact`
+  const upsertSession = db.prepare(upsertSessionSql)
+  const upsertPlaceholders = (upsertSessionSql.match(/\?/g) ?? []).length
+  /** 绑定全部 26 个实参；长度与占位符不符立即抛错，绝不把缺参静默绑成 NULL。 */
+  const upsertSessionRow = (row: SessionRow): void => {
+    const values = sessionUpsertValues(row)
+    if (values.length !== upsertPlaceholders) {
+      throw new Error(`sessions upsert expects ${upsertPlaceholders} values, got ${values.length}`)
+    }
+    upsertSession.run(...values)
+  }
   // 增量面（v6,issue #3）：旧行翻转与链尾重解析的定点 UPDATE。
   const updateSegmentSurface = db.prepare(`UPDATE segments SET
     on_surface=?, compressed=?, surface_tokens=?, replaced_by=?
@@ -322,7 +396,7 @@ PRAGMA application_id=0x44525343;
       try {
         db.prepare('DELETE FROM segments WHERE session_id=?').run(row.session_id)
         db.prepare('DELETE FROM replaces WHERE session_id=?').run(row.session_id)
-        db.prepare('DELETE FROM segments_fts WHERE session_id=?').run(row.session_id)
+        clearFtsRows(row.session_id)
         for (const seg of segments) {
           // v5 写路径：原文/检索文入典（地面真值不动）；redacted 臂同源
           // redactSecrets 派生——未命中行与原文同串同 hash，字典自动共块。
@@ -339,14 +413,9 @@ PRAGMA application_id=0x44525343;
         }
         for (const seg of segments) {
           if (seg.searchText === '') continue
-          insertFts.run(segmentForIndex(seg.searchText), row.session_id, seg.seq, seg.kind)
+          insertFtsRow(segmentForIndex(seg.searchText), row.session_id, seg.seq, seg.kind)
         }
-        upsertSession.run(
-          row.session_id, row.dir_id, row.title, row.cwd, row.event_count, row.max_seq,
-          row.turn_count, row.segment_tokens, row.surface_tokens, row.gross_saved,
-          row.recall_tokens, row.compress_pairs, row.recall_pairs, row.basis,
-          row.artifact_bytes, row.artifact_mtime_ms, row.last_time_ms, row.format_generation,
-          row.archived, row.synced_at)
+        upsertSessionRow(row)
         db.exec('COMMIT')
       } catch (error) {
         db.exec('ROLLBACK')
@@ -386,7 +455,7 @@ PRAGMA application_id=0x44525343;
         }
         for (const seg of newSegments) {
           if (seg.searchText === '') continue
-          insertFts.run(segmentForIndex(seg.searchText), sessionId, seg.seq, seg.kind)
+          insertFtsRow(segmentForIndex(seg.searchText), sessionId, seg.seq, seg.kind)
         }
         // 旧行翻转/链尾重解析：定点 UPDATE（纯函数已算好终值，这里只落库）。
         for (const upd of delta.priorSegmentUpdates) {
@@ -396,14 +465,7 @@ PRAGMA application_id=0x44525343;
         for (const seq of delta.priorReplaceLiveOff) {
           updateReplaceLive.run(sessionId, seq)
         }
-        upsertSession.run(
-          row.session_id, row.dir_id, row.title, row.cwd, row.event_count, row.max_seq,
-          row.turn_count, row.segment_tokens, row.surface_tokens, row.gross_saved,
-          row.recall_tokens, row.compress_pairs, row.recall_pairs, row.basis,
-          row.artifact_bytes, row.artifact_mtime_ms, row.last_time_ms, row.format_generation,
-          row.archived, row.synced_at,
-          row.frame_offset, row.frame_consumed, row.frame_roll_turn, row.frame_roll_step,
-          row.frame_basis, row.frame_artifact)
+        upsertSessionRow(row)
         db.exec('COMMIT')
       } catch (error) {
         db.exec('ROLLBACK')
@@ -423,7 +485,7 @@ PRAGMA application_id=0x44525343;
       db.exec('BEGIN')
       try {
         db.prepare('DELETE FROM segments WHERE session_id=?').run(sessionId)
-        db.prepare('DELETE FROM segments_fts WHERE session_id=?').run(sessionId)
+        clearFtsRows(sessionId)
         db.prepare('DELETE FROM replaces WHERE session_id=?').run(sessionId)
         const head = db.prepare('DELETE FROM sessions WHERE session_id=?').run(sessionId)
         // v5 纪律：blocks 只增不删（共享块归属不可知；字典体积有上界=语料 distinct 集）。

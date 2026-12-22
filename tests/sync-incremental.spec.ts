@@ -320,6 +320,43 @@ describe('帧级增量水位（真库全链路）', () => {
     expect(off2 - off1).toBe(b2.length) // 水位推进 == 追加帧字节（读取面 O(新增)）
     rig.store.close()
   })
+
+  it('场景8 重启后水位仍在（issue #5）：DB 里 6 个 frame_* 非 NULL → 重开库后追加走增量而非全量', async () => {
+    const home = tempDir()
+    const lib = tempDir()
+    const { path } = sessionDir(home, 'slug-h')
+    const first = makeRig(lib)
+    appendFileSync(path, frame([
+      mkHeader('slug-h'),
+      row(0, 'step/start', { turn: 1, step: 1 }),
+      textOf(1, 'restart alpha body'),
+      textOf(2, 'restart beta body'),
+    ]))
+    expect((await first.sync.syncAll({ dshHome: home })).updated).toBe(1)
+    // 旧 bug：replaceSession 少传 6 个 frame_* 实参 → DB 落 NULL，但常驻 summaries 是
+    // 内存行仍然正确，所以此前只用 summaries 断言的用例看不出来。第一道闸：直接读 DB。
+    const persisted = first.store.db.prepare(`SELECT frame_offset, frame_consumed, frame_roll_turn,
+      frame_roll_step, frame_basis, frame_artifact FROM sessions WHERE session_id=?`).get('slug-h') as
+      { frame_offset: number | null; frame_consumed: number | null; frame_roll_turn: number | null;
+        frame_roll_step: number | null; frame_basis: string | null; frame_artifact: string | null }
+    expect(persisted.frame_offset).toBe(statSync(path).size)
+    expect(persisted.frame_consumed).toBe(3)
+    expect(persisted.frame_roll_turn).toBe(1)
+    expect(persisted.frame_roll_step).toBe(1)
+    expect(persisted.frame_basis).toBe('chars/4')
+    expect(persisted.frame_artifact).not.toBeNull()
+    first.store.close()
+
+    // 重启：新 store 从 DB 载入 summaries；旧 bug 下水位是 NULL，增量门禁失效 → 全量重写。
+    const restarted = makeRig(lib)
+    appendFileSync(path, frame([textOf(3, 'restart gamma body')]))
+    expect((await restarted.sync.syncAll({ dshHome: home })).updated).toBe(1)
+    expect(restarted.replaceSpy).toHaveBeenCalledTimes(0)
+    expect(restarted.applySpy).toHaveBeenCalledTimes(1)
+    expect(restarted.store.summaries.get('slug-h')!.frame_consumed).toBe(4)
+    expect(restarted.store.summaries.get('slug-h')!.frame_offset).toBe(statSync(path).size)
+    restarted.store.close()
+  })
 })
 
 // ─────────────────────────── 尾段解码器单元面 ───────────────────────────
