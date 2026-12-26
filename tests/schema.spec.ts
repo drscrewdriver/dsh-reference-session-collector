@@ -402,4 +402,47 @@ describe('openProjectionStore / replaceSession', () => {
       rmRetry(legacyDir)
     }
   })
+
+  it('v6→v7 幂等回填：映射表已有残留行（rowid 撞主键）也能升级，并重建与 FTS 的一一对应', () => {
+    const legacyDir = mkdtempSync(join(tmpdir(), 'drs-v6-residue-'))
+    try {
+      const projection = projectSessionEvents(events, { dirId: 'dv6r', sessionId: 'sv6r' })
+      const seed = openProjectionStore(legacyDir)
+      try {
+        seed.replaceSession(projection, 4096, 1000)
+      } finally { seed.close() }
+      // 还原成现场形态：版本串 6，映射表已在且含残留行——一行与现存 FTS rowid 撞主键
+      // 但归属已过期，一行指向不存在的 FTS 行。旧迁移盲插会抛 UNIQUE 并整体回滚。
+      const downgrade = new DatabaseSync(join(legacyDir, 'projection.db'))
+      try {
+        downgrade.exec(`
+          UPDATE meta SET value='6' WHERE key='schema_version';
+          DELETE FROM segments_fts_map WHERE fts_rowid = (SELECT MAX(rowid) FROM segments_fts);
+          UPDATE segments_fts_map SET session_id='stale', seq=42;
+          INSERT INTO segments_fts_map(fts_rowid, session_id, seq) VALUES(999999, 'ghost', 7)`)
+      } finally { downgrade.close() }
+
+      const upgraded = openProjectionStore(legacyDir)
+      try {
+        const version = upgraded.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string }
+        expect(version.value).toBe('7')
+        expect(upgraded.summaries.size).toBe(1)
+        expect((upgraded.db.prepare('SELECT COUNT(*) c FROM segments_fts').get() as { c: number }).c).toBe(2)
+        // 映射表 = segments_fts 的精确投影：不多（无悬挂/残留）不少（每行都被登记），归属一致
+        expect((upgraded.db.prepare('SELECT COUNT(*) c FROM segments_fts_map').get() as { c: number }).c).toBe(2)
+        expect((upgraded.db.prepare(`SELECT COUNT(*) c FROM segments_fts f
+          LEFT JOIN segments_fts_map m ON m.fts_rowid=f.rowid AND m.session_id=f.session_id AND m.seq=f.seq
+          WHERE m.fts_rowid IS NULL`).get() as { c: number }).c).toBe(0)
+        expect((upgraded.db.prepare(`SELECT COUNT(*) c FROM segments_fts_map m
+          LEFT JOIN segments_fts f ON f.rowid=m.fts_rowid
+          WHERE f.rowid IS NULL`).get() as { c: number }).c).toBe(0)
+        // 升级后按 rowid 清行生效：FTS 与映射都不留孤儿
+        expect(upgraded.deleteSession('sv6r')).toBe(true)
+        expect((upgraded.db.prepare('SELECT COUNT(*) c FROM segments_fts').get() as { c: number }).c).toBe(0)
+        expect((upgraded.db.prepare('SELECT COUNT(*) c FROM segments_fts_map').get() as { c: number }).c).toBe(0)
+      } finally { upgraded.close() }
+    } finally {
+      rmRetry(legacyDir)
+    }
+  })
 })

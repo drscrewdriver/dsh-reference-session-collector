@@ -304,8 +304,12 @@ PRAGMA application_id=0x44525343;
   if (resets) db.exec('VACUUM')
   if (inPlaceFromV6) {
     // 旧 FTS 行全部归映射表所有：一次顺序扫完成回填，之后按 rowid 才能定向删。
+    // 映射完全可由 segments_fts 推导，回填前先清空既有映射：0.2.29 的迁移直接盲插，
+    // 若 segments_fts_map 已有残留行（rowid 撞主键）会抛 UNIQUE 约束错并回滚，库永远
+    // 停在 v6。重建式回填幂等：残留的旧映射/悬挂映射一并清掉，崩溃后重开可安全重试。
     db.exec('BEGIN')
     try {
+      db.exec('DELETE FROM segments_fts_map')
       db.exec(`INSERT INTO segments_fts_map(fts_rowid, session_id, seq)
                SELECT rowid, session_id, seq FROM segments_fts`)
       db.exec('COMMIT')
